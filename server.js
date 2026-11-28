@@ -94,7 +94,7 @@ wss.on('connection', ws => {
     switch (m.t) {
       case 'hello':
         c.name = String(m.name || 'Игрок').slice(0, 24);
-        if (r) { r.players.get(id).name = c.name; broadcastRoom(r); }
+        if (r) { r.players.get(id).name = c.name; broadcastRoom(r); if (r.host === id) broadcastRooms(); }
         break;
       case 'list': send(ws, { t: 'rooms', rooms: roomsList() }); break;
       case 'create': {
