@@ -1,0 +1,153 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Front Warrior — Мир 2026</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Russo+One&family=Oswald:wght@300;400;500;600;700&family=PT+Serif:wght@400;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+<canvas id="map"></canvas>
+<div id="vignette"></div>
+
+<!-- ============ ЗАГРУЗКА ============ -->
+<div id="loading" class="screen">
+  <div class="load-box">
+    <div class="logo">FRONT <span>WARRIOR</span></div>
+    <div class="load-sub">МИР · 2026</div>
+    <div class="load-bar"><div id="loadFill"></div></div>
+    <div id="loadText">Инициализация…</div>
+  </div>
+</div>
+
+<!-- ============ ГЛАВНОЕ МЕНЮ ============ -->
+<div id="mainMenu" class="screen hidden">
+  <div class="menu-left">
+    <div class="logo big">FRONT <span>WARRIOR</span></div>
+    <div class="menu-sub">Глобальная военная стратегия · Мир 2026</div>
+    <div class="menu-buttons">
+      <button class="mbtn" id="btnContinue">Продолжить</button>
+      <button class="mbtn primary" id="btnNew">Одиночная игра</button>
+      <button class="mbtn primary" id="btnMP">Мультиплеер</button>
+      <button class="mbtn" id="btnHelp">Как играть</button>
+      <button class="mbtn" id="btnCredits">Об игре</button>
+    </div>
+    <div class="menu-ver">v1.1 · стартовая дата: 1 января 2026</div>
+  </div>
+  <div class="menu-right panel">
+    <div class="panel-h">Сводка: крупнейшие армии мира 2026</div>
+    <div id="menuArmies"></div>
+    <div class="menu-note">Активный личный состав вооружённых сил, оценки 2025–2026 гг.</div>
+  </div>
+</div>
+
+<!-- ============ ВЫБОР СТРАНЫ ============ -->
+<div id="selectScreen" class="hidden">
+  <div class="sel-top"><div class="sel-title" id="selTitle">ВЫБЕРИТЕ ГОСУДАРСТВО</div><div class="sel-hint">нажмите на страну на карте или выберите из списка · колесо мыши — масштаб · перетаскивание — перемещение</div></div>
+  <div class="sel-left panel">
+    <div class="panel-h">Крупные державы</div>
+    <div id="featuredList" class="scroll"></div>
+    <div class="panel-h small">Поиск</div>
+    <input id="countrySearch" type="text" placeholder="Название страны…" autocomplete="off">
+    <div id="searchResults" class="scroll"></div>
+  </div>
+  <div class="sel-right panel" id="selInfo">
+    <div class="sel-empty">Выберите страну на карте</div>
+  </div>
+  <button class="btn back-btn" id="selBack">← Главное меню</button>
+</div>
+<div id="roomPanel" class="panel hidden"></div>
+
+<!-- ============ МУЛЬТИПЛЕЕР: СПИСОК КОМНАТ ============ -->
+<div id="mpScreen" class="screen hidden">
+  <div class="mp-box panel">
+    <div class="panel-h">МУЛЬТИПЛЕЕР</div>
+    <div class="mp-body">
+      <div class="mp-row"><label for="mpName">Ваше имя</label><input id="mpName" maxlength="24" autocomplete="off"></div>
+      <div class="mp-status" id="mpStatus">Подключение…</div>
+      <div class="sec-title">Создать комнату</div>
+      <div class="mp-row"><input id="mpRoomName" maxlength="40" placeholder="Название комнаты" autocomplete="off"><button class="btn gold" id="mpCreate">Создать</button></div>
+      <div class="sec-title">Комнаты <button class="btn small" id="mpRefresh">⟳ Обновить</button></div>
+      <div id="mpRooms" class="scroll"></div>
+    </div>
+    <div class="mp-foot"><button class="btn" id="mpBack">← Главное меню</button><span class="note">До 8 игроков · у каждого своя страна</span></div>
+  </div>
+</div>
+
+<!-- ============ ИГРОВОЙ ИНТЕРФЕЙС ============ -->
+<div id="hud" class="hidden">
+  <div id="topbar">
+    <div class="tb-country" id="tbCountry">
+      <div class="flag-frame"><img id="tbFlag" alt=""></div>
+      <div><div id="tbName"></div><div id="tbFaction"></div></div>
+    </div>
+    <div class="tb-res" id="tbRes"></div>
+    <div class="tb-time">
+      <button class="tbtn" id="btnSlower" title="Медленнее (−)">−</button>
+      <div class="date-box" id="dateBox">
+        <div id="tbDate"></div>
+        <div class="speed" id="speedPips"><i></i><i></i><i></i><i></i><i></i></div>
+      </div>
+      <button class="tbtn" id="btnFaster" title="Быстрее (+)">+</button>
+      <button class="tbtn play" id="btnPause" title="Пауза (Пробел)">❚❚</button>
+    </div>
+  </div>
+
+  <div id="leftbar">
+    <button class="lbtn" data-panel="build" title="Строительство (B)"><span>🔨</span><em>Стройка</em></button>
+    <button class="lbtn" data-panel="army" title="Армия (A)"><span>🪖</span><em>Армия</em></button>
+    <button class="lbtn" data-panel="war" title="Войны и дипломатия (W)"><span>⚔️</span><em>Войны</em></button>
+    <button class="lbtn" data-panel="eco" title="Экономика (E)"><span>💰</span><em>Экономика</em></button>
+    <div class="lsep"></div>
+    <button class="lbtn tool" data-mode="arrow" title="Стрелка наступления (F)"><span>➹</span><em>Наступл.</em></button>
+    <button class="lbtn tool" data-mode="front" title="Линия фронта (G)"><span>〰️</span><em>Фронт</em></button>
+    <button class="lbtn tool" data-mode="missile" title="Ракетный удар (R)"><span>🚀</span><em>Ракеты</em></button>
+  </div>
+
+  <div id="sidePanel" class="panel hidden"></div>
+  <div id="infoPanel" class="panel hidden"></div>
+  <div id="armyBar" class="panel hidden"></div>
+  <div id="modeHint" class="hidden"></div>
+  <div id="pausedBanner" class="hidden">ПАУЗА — нажмите ПРОБЕЛ</div>
+  <div id="log"></div>
+  <div id="toasts"></div>
+  <div id="chatBox" class="hidden"><div id="chatLog" class="chat-log"></div><input id="chatInput" class="chat-in" maxlength="200" placeholder="Сообщение… (Enter — отправить, Esc — закрыть)" autocomplete="off"><div class="chat-hint">Enter — чат</div></div>
+  <div id="hotkeys">
+    <b>Пробел</b> пауза · <b>1–5</b> скорость · <b>ЛКМ</b> выбрать · <b>перетащить армию</b> — приказ · <b>ПКМ</b> — двигать выбранные · <b>Shift+ЛКМ</b> — рамка · <b>F</b> стрелка · <b>G</b> фронт · <b>Q</b> все армии · <b>Esc</b> меню
+  </div>
+</div>
+<div id="tooltip" class="hidden"></div>
+
+<!-- ============ СОБЫТИЯ / МЕНЮ ПАУЗЫ ============ -->
+<div id="modalWrap" class="hidden">
+  <div id="modal" class="panel event">
+    <div class="ev-head"><div class="ev-title" id="evTitle"></div></div>
+    <div class="ev-pic" id="evPic"></div>
+    <div class="ev-text" id="evText"></div>
+    <div class="ev-btns" id="evBtns"></div>
+  </div>
+</div>
+
+<div id="pauseMenu" class="hidden">
+  <div class="panel pm-box">
+    <div class="panel-h">МЕНЮ</div>
+    <button class="mbtn" id="pmResume">Продолжить</button>
+    <button class="mbtn" id="pmSave">Сохранить игру</button>
+    <button class="mbtn" id="pmLoad">Загрузить игру</button>
+    <button class="mbtn" id="pmHelp">Как играть</button>
+    <button class="mbtn danger" id="pmExit">Выйти в главное меню</button>
+  </div>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/d3/7.9.0/d3.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/topojson-client@3.1.0/dist/topojson-client.min.js"></script>
+<script src="js/data.js"></script>
+<script src="js/map.js"></script>
+<script src="js/game.js"></script>
+<script src="js/net.js"></script>
+<script src="js/ui.js"></script>
+</body>
+</html>
