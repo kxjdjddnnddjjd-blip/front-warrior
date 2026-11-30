@@ -103,7 +103,7 @@ wss.on('connection', ws => {
         const room = {
           id: rid, name: String(m.name || `Комната ${c.name}`).slice(0, 40), host: id,
           players: new Map([[id, { name: c.name, country: null }]]),
-          opts: { difficulty: 1, alliances: true, conflicts: true }, started: false,
+          opts: { difficulty: 1, alliances: true, conflicts: true, living: true }, started: false,
         };
         rooms.set(rid, room); c.room = rid;
         broadcastRoom(room); broadcastRooms();
@@ -131,7 +131,7 @@ wss.on('connection', ws => {
       }
       case 'opts':
         if (r && r.host === id && !r.started && m.opts) {
-          r.opts = { difficulty: Math.max(0, Math.min(2, +m.opts.difficulty || 0)), alliances: !!m.opts.alliances, conflicts: !!m.opts.conflicts };
+          r.opts = { difficulty: Math.max(0, Math.min(2, +m.opts.difficulty || 0)), alliances: !!m.opts.alliances, conflicts: !!m.opts.conflicts, living: m.opts.living !== false };
           broadcastRoom(r);
         }
         break;

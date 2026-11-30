@@ -101,6 +101,8 @@
     <button class="lbtn" data-panel="army" title="Армия (A)"><span>🪖</span><em>Армия</em></button>
     <button class="lbtn" data-panel="war" title="Войны и дипломатия (W)"><span>⚔️</span><em>Войны</em></button>
     <button class="lbtn" data-panel="eco" title="Экономика (E)"><span>💰</span><em>Экономика</em></button>
+    <button class="lbtn" data-panel="focus" title="Национальные фокусы (N)"><span>🎯</span><em>Фокусы</em></button>
+    <button class="lbtn" data-panel="news" title="Вести мира (M)"><span>📰</span><em>Газета</em></button>
     <div class="lsep"></div>
     <button class="lbtn tool" data-mode="arrow" title="Стрелка наступления (F)"><span>➹</span><em>Наступл.</em></button>
     <button class="lbtn tool" data-mode="front" title="Линия фронта (G)"><span>〰️</span><em>Фронт</em></button>
@@ -109,6 +111,7 @@
 
   <div id="sidePanel" class="panel hidden"></div>
   <div id="infoPanel" class="panel hidden"></div>
+  <div id="focusPanel" class="panel hidden"></div>
   <div id="armyBar" class="panel hidden"></div>
   <div id="modeHint" class="hidden"></div>
   <div id="pausedBanner" class="hidden">ПАУЗА — нажмите ПРОБЕЛ</div>
@@ -116,7 +119,7 @@
   <div id="toasts"></div>
   <div id="chatBox" class="hidden"><div id="chatLog" class="chat-log"></div><input id="chatInput" class="chat-in" maxlength="200" placeholder="Сообщение… (Enter — отправить, Esc — закрыть)" autocomplete="off"><div class="chat-hint">Enter — чат</div></div>
   <div id="hotkeys">
-    <b>Пробел</b> пауза · <b>1–5</b> скорость · <b>ЛКМ</b> выбрать · <b>перетащить армию</b> — приказ · <b>ПКМ</b> — двигать выбранные · <b>Shift+ЛКМ</b> — рамка · <b>F</b> стрелка · <b>G</b> фронт · <b>Q</b> все армии · <b>Esc</b> меню
+    <b>Пробел</b> пауза · <b>1–5</b> скорость · <b>ЛКМ</b> выбрать · <b>перетащить армию</b> — приказ · <b>ПКМ</b> — двигать выбранные · <b>Shift+ЛКМ</b> — рамка · <b>F</b> стрелка · <b>G</b> фронт · <b>Q</b> все армии · <b>N</b> фокусы · <b>M</b> газета · <b>Esc</b> меню
   </div>
 </div>
 <div id="tooltip" class="hidden"></div>
@@ -145,6 +148,7 @@
 <script src="https://cdnjs.cloudflare.com/ajax/libs/d3/7.9.0/d3.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/topojson-client@3.1.0/dist/topojson-client.min.js"></script>
 <script src="js/data.js"></script>
+<script src="js/focus.js"></script>
 <script src="js/map.js"></script>
 <script src="js/game.js"></script>
 <script src="js/net.js"></script>

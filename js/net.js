@@ -125,7 +125,7 @@ const NET = {
     const s = { t: 'state', d: G.day, p: G.paused ? 1 : 0, sp: G.speed };
     s.a = G.armies.map(a => {
       const r = [a.id, a.owner, r3(a.lon), r3(a.lat), Math.round(a.str), Math.round(a.maxStr), r2(a.org),
-        (a.retreating ? 1 : 0) | (a.target ? 2 : 0), isHuman(a.owner) && a.path.length ? a.path.map(p => [r2(p[0]), r2(p[1])]) : 0, a.planId || 0];
+        (a.retreating ? 1 : 0) | (a.target ? 2 : 0) | (a.sup === false ? 4 : 0), isHuman(a.owner) && a.path.length ? a.path.map(p => [r2(p[0]), r2(p[1])]) : 0, a.planId || 0];
       if (!this.sentNames.has(a.id)) { r.push(a.name); this.sentNames.add(a.id); }
       return r;
     });
@@ -137,10 +137,15 @@ const NET = {
     s.e = {};
     for (const k of Object.keys(G.humans)) {
       const v = G.ent[k];
-      s.e[k] = [r2(v.money), r2(v.gold), Math.round(v.manpower), v.factories, r3(v.income), r3(v.upkeep), r2(v.tension), v.faction, v.capCell, v.victoryShown ? 1 : 0];
+      s.e[k] = [r2(v.money), r2(v.gold), Math.round(v.manpower), v.factories, r3(v.income), r3(v.upkeep), r2(v.tension), v.faction, v.capCell, v.victoryShown ? 1 : 0,
+        v.focus || 0, v.done, v.mod, v.overlord, r3(v.q), v.conference];
     }
     s.ai = [];
-    G.ent.forEach((v, k) => { if (v.mobilized || v.capitulated) s.ai.push([k, Math.round(v.initialStr), v.mobilized ? 1 : 0, v.capitulated ? 1 : 0]); });
+    G.ent.forEach((v, k) => {
+      if (G.humans[k]) return;
+      if (v.mobilized || v.capitulated || v.overlord != null || v.conference != null || v.focus)
+        s.ai.push([k, Math.round(v.initialStr), v.mobilized ? 1 : 0, v.capitulated ? 1 : 0, v.overlord ?? -1, v.conference ?? -1, v.focus ? v.focus.id : 0, v.faction]);
+    });
     s.hu = G.humans;
     s.b = G.buildings.map(b => [b.id, b.owner, b.type, r3(b.lon), r3(b.lat), b.progress, b.done ? 1 : 0, b.cd]);
     s.tr = G.training.map(t => [t.owner, t.size, t.days, t.total]);
@@ -168,7 +173,7 @@ const NET = {
       else { a.plon = a.plon + dLon(a.plon, a.lon) * prog; a.plat = a.plat + (a.lat - a.plat) * prog; }
       if (r[10]) a.name = r[10];
       a.owner = r[1]; a.lon = r[2]; a.lat = r[3]; a.str = r[4]; a.maxStr = r[5]; a.org = r[6];
-      a.retreating = !!(r[7] & 1); a.target = (r[7] & 2) ? 1 : null; a.path = r[8] || []; a.planId = r[9] || null;
+      a.retreating = !!(r[7] & 1); a.target = (r[7] & 2) ? 1 : null; a.sup = !(r[7] & 4); a.path = r[8] || []; a.planId = r[9] || null;
       return a;
     });
     if (s.c) {
@@ -181,9 +186,17 @@ const NET = {
       const v = G.ent[k], e = s.e[k];
       [v.money, v.gold, v.manpower, v.factories, v.income, v.upkeep, v.tension, v.faction, v.capCell] = e;
       v.victoryShown = !!e[9];
+      v.focus = e[10] || null; v.done = e[11] || []; v.mod = e[12] || v.mod; v.overlord = e[13] ?? null; v.q = e[14] || v.q; v.conference = e[15] ?? null;
     }
-    for (const v of G.ent) { v.capitulated = false; v.mobilized = false; }
-    for (const [k, str, mob, cap] of s.ai) { G.ent[k].initialStr = str; G.ent[k].mobilized = !!mob; G.ent[k].capitulated = !!cap; }
+    const sig0 = G.ent.map(v => v.overlord).join(',');
+    G.ent.forEach((v, k) => { if (!s.e[k]) { v.capitulated = false; v.mobilized = false; v.overlord = null; v.conference = null; v.focus = null; } });
+    for (const [k, str, mob, cap, ov, conf, fid, fac] of s.ai) {
+      const v = G.ent[k];
+      v.initialStr = str; v.mobilized = !!mob; v.capitulated = !!cap;
+      v.overlord = ov >= 0 ? ov : null; v.conference = conf >= 0 ? conf : null;
+      v.focus = fid ? { id: fid, p: 0, days: 1 } : null; v.faction = fac ?? v.faction;
+    }
+    if (G.ent.map(v => v.overlord).join(',') !== sig0) M.layerDirty = true;
     G.buildings = s.b.map(r => ({ id: r[0], owner: r[1], type: r[2], lon: r[3], lat: r[4], progress: r[5], done: !!r[6], cd: r[7], cell: cellOf(r[3], r[4]) }));
     G.training = s.tr.map(r => ({ owner: r[0], size: r[1], days: r[2], total: r[3] }));
     G.battles = s.bt || [];
@@ -195,6 +208,7 @@ const NET = {
     if (s.msg) for (const [to, kind, a, b] of s.msg) {
       if (to !== G.me) continue;
       if (kind === 'log') UI.log(a, b); else if (kind === 'toast') UI.toast(a, b); else if (kind === 'event') UI.event(a);
+      else if (kind === 'news') UI.news(a, !!b[0], !!b[1]);
     }
     if (G.me >= 0 && G.humans[G.me] && G.humans[G.me].defeated) G.over = true;
     recount();

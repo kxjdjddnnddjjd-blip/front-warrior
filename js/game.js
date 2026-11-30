@@ -51,7 +51,10 @@ const G = {
   isHostile(a, b) { return atWar(a, b); },
   hasAccess(a, k) {
     if (k < 0 || a === k) return true;
-    const fa = G.ent[a] && G.ent[a].faction, fk = G.ent[k] && G.ent[k].faction;
+    const ea = G.ent[a], ek = G.ent[k];
+    if (!ea || !ek) return false;
+    if (ea.overlord === k || ek.overlord === a || (ea.overlord != null && ea.overlord === ek.overlord)) return true;
+    const fa = ea.faction, fk = ek.faction;
     if (fa && fa === fk) return true;
     const fo = G.foes[a]; if (!fo) return false;
     for (const e of fo) if (G.foes[k] && G.foes[k].has(e)) return true; // союзники по войне
@@ -90,6 +93,17 @@ function eventTo(who, ev) {
   if (who === G.me) UI.event(ev); else NET.outMsg(who, 'event', ev);
 }
 
+// Газета в стиле HOI4: рассылается всем игрокам. popup: 'all' | [idx] — кому показать разворот
+function news(n, o = {}) {
+  n.d = G.dateStr();
+  for (const h of humanList()) {
+    const pop = o.popup === 'all' || (Array.isArray(o.popup) && o.popup.includes(h));
+    const log = o.log !== false || pop;
+    if (h === G.me) UI.news(n, pop, log);
+    else NET.outMsg(h, 'news', n, [pop ? 1 : 0, log ? 1 : 0]);
+  }
+}
+
 function armyById(id) { for (const a of G.armies) if (a.id === id) return a; return null; }
 function personnelOf(k) { let s = 0; for (const a of G.armies) if (a.owner === k) s += a.str; return s; }
 function builtCount(k, t) { return (G.built[k] && G.built[k][t]) || 0; }
@@ -112,6 +126,9 @@ function initEntState() {
       capitulated: false, armyCounter: 0, capCell, initialStr: 0, faction: e.faction || null,
       recruitT: 30 + Math.floor(Math.random() * 20), missileT: 4 + Math.floor(Math.random() * 8),
       money: 0, gold: 0, income: 0, upkeep: 0, tension: 5, mobilized: false, victoryShown: false,
+      mod: { attack: 0, defense: 0, income: 0, build: 0, org: 0 }, focus: null, done: [],
+      overlord: null, conference: null, extraArmy: 0, warBonus: {},
+      aiFocus: e.armyK >= 60 || e.gdp >= 400,
     };
   });
   G.cellValue = M.entities.map(e => Math.max(1, Math.sqrt(e.gdp) / 3) * 0.1 * 0.5 / Math.max(1, e.cells0));
@@ -207,11 +224,11 @@ function freeArmies(k) {
   return G.armies.filter(a => a.owner === k && !a.target && !a.retreating && !nearHostileCells(a, 3));
 }
 
-function spawnAIArmies(x, vs) {
+function spawnAIArmies(x, vsSet) {
   if (!G.ownedCount || G.ownCtrl[x] === 0) return;
-  const strs = armyStrengths(M.entities[x].armyK * 1000);
+  const strs = armyStrengths(M.entities[x].armyK * 1000 + (G.ent[x].extraArmy || 0));
   if (!strs.length) return;
-  const fr = frontier(new Set([x]), new Set([vs]));
+  const fr = frontier(new Set([x]), vsSet instanceof Set ? vsSet : new Set([vsSet]));
   const land = fr.dmin <= 2;
   const nB = Math.min(strs.length, Math.ceil(strs.length * (land ? 0.7 : 0.4)));
   const pos = spread(fr.cells, nB);
@@ -247,7 +264,8 @@ function newGame(players, opts) {
     selected: new Set(), worldWars: [], built: {}, peaceOffers: new Set(), lastAIMissile: -99,
   });
   for (const p of players) G.humans[p.idx] = { name: p.name || 'Игрок', cid: p.cid || null };
-  G.difficulty = opts.difficulty; G.opts = { alliances: opts.alliances, conflicts: opts.conflicts };
+  G.difficulty = opts.difficulty;
+  G.opts = { alliances: opts.alliances, conflicts: opts.conflicts, living: opts.living !== false };
   M.owner.set(M.owner0); M.ctrl.set(M.owner0);
   initEntState();
   const ru = M.byKey['643'], ua = M.byKey['804'];
@@ -273,6 +291,7 @@ function newGame(players, opts) {
   if (opts.conflicts && ru && ua) {
     if (isHuman(ru.idx)) startWar(ru.idx, ua.idx, { initial: true });
     else if (isHuman(ua.idx)) startWar(ua.idx, ru.idx, { initial: true });
+    else if (G.opts.living) startWar(ru.idx, ua.idx, { initial: true }); // живой мир: война идёт по-настоящему
     else G.worldWars.push([ru.idx, ua.idx]);
   }
   recount();
@@ -280,59 +299,79 @@ function newGame(players, opts) {
 }
 
 // ---------- войны ----------
+function alive(x) { return x >= 0 && !G.ent[x].capitulated && G.ownedCount[x] > 0; }
+function puppetsOf(x) { const r = []; G.ent.forEach((s, k) => { if (s.overlord === x && alive(k)) r.push(k); }); return r; }
+function isMajor(k) { const e = M.entities[k]; return TOP_POWERS.includes(e.key) || e.armyK >= 300 || e.gdp >= 1500; }
+
+// Универсальное объявление войны: att и его вассалы против tgt, его вассалов и союзников по альянсу (ИИ)
 function startWar(att, tgt, opts = {}) {
-  if (att === tgt || att < 0 || tgt < 0 || atWar(att, tgt) || G.ent[tgt].capitulated || G.ent[att].capitulated) return;
-  const attH = isHuman(att);
-  if (!attH && !isHuman(tgt)) return; // войны ИИ против ИИ не моделируются
-  const H = attH ? att : tgt;          // человек, вокруг которого строится война
-  const lead = attH ? tgt : att;       // главный противник
-  const opp = [lead];
-  const leadF = G.ent[lead].faction;
-  if (!opts.initial && G.opts.alliances && leadF) {
-    if (G.ent[H].faction === leadF) {
-      G.ent[H].faction = null;
-      note(H, `Вы вышли из альянса ${FACTIONS[leadF].name}`, 'warn');
+  if (att === tgt || att < 0 || tgt < 0 || atWar(att, tgt) || G.ent[tgt].capitulated || G.ent[att].capitulated) return false;
+  const A = [att], B = [tgt];
+  const tf = G.ent[tgt].faction;
+  let independence = false;
+  if (G.ent[att].overlord === tgt) { G.ent[att].overlord = null; independence = true; M.layerDirty = true; }
+  if (!opts.initial) {
+    if (G.opts.alliances && tf) {
+      if (G.ent[att].faction === tf) { G.ent[att].faction = null; note(att, `Вы вышли из альянса ${FACTIONS[tf].name}`, 'warn'); }
+      for (const e of M.entities) {
+        const x = e.idx;
+        if (x !== tgt && x !== att && G.ent[x].faction === tf && !isHuman(x) && alive(x) && !atWar(att, x)) B.push(x);
+      }
     }
-    for (const e of M.entities) {
-      const x = e.idx;
-      if (x !== lead && x !== H && G.ent[x].faction === leadF && !isHuman(x) && !G.ent[x].capitulated && G.ownedCount[x] > 0 && !atWar(H, x)) opp.push(x);
-    }
+    for (const side of [A, B]) for (const x of [...side]) for (const p of puppetsOf(x)) if (!A.includes(p) && !B.includes(p)) side.push(p);
   }
-  const freeH = freeArmies(H);
-  const freeOpp = opp.filter(isHuman).map(o => [o, freeArmies(o)]);
-  for (const x of opp) addWar(H, x);
-  G.worldWars = G.worldWars.filter(w => !(w.includes(H) && w.some(x => opp.includes(x))));
-  for (const x of opp) if (!isHuman(x) && !G.ent[x].mobilized) { spawnAIArmies(x, H); G.ent[x].mobilized = true; }
-  deployArmies(H, freeH, new Set(opp), opts.initial ? 0.85 : 1);
-  for (const [o, fr] of freeOpp) deployArmies(o, fr, new Set([H]), opts.initial ? 0.85 : 1);
+  const free = new Map();
+  for (const x of A.concat(B)) if (isHuman(x)) free.set(x, freeArmies(x));
+  for (const a of A) for (const b of B) if (a !== b && !atWar(a, b)) addWar(a, b);
+  for (const x of A.concat(B)) if (!isHuman(x) && !G.ent[x].mobilized) { spawnAIArmies(x, G.foes[x]); G.ent[x].mobilized = true; }
+  for (const [x, fr] of free) deployArmies(x, fr, new Set(A.includes(x) ? B : A), opts.initial ? 0.85 : 1);
+  const AN = M.entities[att].name, TN = M.entities[tgt].name;
   if (opts.initial) {
     for (const a of G.armies) a.still = 15;
-    note(H, `Продолжается война: ${M.entities[H].name} — ${M.entities[lead].name}`, 'war');
-    if (isHuman(lead)) note(lead, `Продолжается война: ${M.entities[lead].name} — ${M.entities[H].name}`, 'war');
-    return;
+    note(att, `Продолжается война: ${AN} — ${TN}`, 'war');
+    note(tgt, `Продолжается война: ${TN} — ${AN}`, 'war');
+    return true;
   }
-  if (attH) G.ent[att].tension = Math.min(100, G.ent[att].tension + 6 + opp.length * 0.4);
-  const allies = opp.slice(1).map(x => M.entities[x].name);
+  if (isHuman(att)) G.ent[att].tension = Math.min(100, G.ent[att].tension + 6 + B.length * 0.4);
+  const allies = B.slice(1).map(x => M.entities[x].name);
   const alliesTxt = allies.length ? `${allies.slice(0, 14).join(', ')}${allies.length > 14 ? ` и ещё ${allies.length - 14}` : ''}` : '';
-  const A = M.entities[att].name, T = M.entities[tgt].name;
-  if (attH) {
+  if (isHuman(att)) {
     eventTo(att, {
-      icon: '⚔️', title: 'ВОЙНА!',
-      text: `<b>${A}</b> объявляет войну государству <b>${T}</b>.` +
-        (allies.length ? `<br><br>Союзники по ${FACTIONS[leadF].name} вступают в войну: ${alliesTxt}.` : '') +
+      icon: '⚔️', title: independence ? 'ВОЙНА ЗА НЕЗАВИСИМОСТЬ!' : 'ВОЙНА!',
+      text: `<b>${AN}</b> объявляет войну государству <b>${TN}</b>.` +
+        (allies.length ? `<br><br>На стороне противника вступают в войну: ${alliesTxt}.` : '') +
         '<br><br>Наши армии выдвинуты на линию государственной границы. Перетаскивайте армии на города или рисуйте стрелки наступления.',
     });
   }
-  if (isHuman(tgt)) {
-    eventTo(tgt, {
+  for (const x of B) if (isHuman(x)) {
+    eventTo(x, {
       icon: '⚔️', title: 'НАМ ОБЪЯВЛЕНА ВОЙНА!',
-      text: `<b>${A}</b> объявляет войну государству <b>${T}</b>!` + (allies.length ? `<br><br>На стороне противника: ${alliesTxt}.` : '') +
+      text: `<b>${AN}</b> объявляет войну государству <b>${TN}</b>!` + (allies.length ? `<br><br>На нашей стороне: ${alliesTxt}.` : '') +
         '<br><br>Наши армии выдвинуты на границу. К оружию!',
-      pause: !attH,
     });
   }
-  for (const h of humanList()) if (h !== att && h !== tgt) note(h, `${A} объявляет войну государству ${T}${allies.length ? ` (+${allies.length})` : ''}`, 'war');
-  note(att, `Объявлена война: ${T}${allies.length ? ` (+${allies.length} союзников)` : ''}`, 'war');
+  // союзники-люди по альянсу получают призыв к оружию
+  if (G.opts.alliances && tf) for (const h of humanList()) {
+    if (h !== att && h !== tgt && G.ent[h].faction === tf && !atWar(h, att) && !G.humans[h].defeated) {
+      eventTo(h, { icon: '📯', title: 'ПРИЗЫВ К ОРУЖИЮ', text: `<b>${AN}</b> напал на нашего союзника по ${FACTIONS[tf].name} — <b>${TN}</b>.<br><br>Вступим ли мы в войну?`, callToArms: att });
+    }
+  }
+  const involved = A.concat(B).filter(isHuman);
+  const big = TOP_POWERS.includes(M.entities[att].key) || TOP_POWERS.includes(M.entities[tgt].key) || involved.length > 0;
+  news({
+    i: independence ? '🗽' : '⚔️', h: independence ? 'ВОССТАНИЕ ВАССАЛА' : pick(['ВОЙНА!', 'ГРОМ ОРУДИЙ', 'МИР НА ГРАНИ', isEurope(tgt) ? 'ЕВРОПА В ОГНЕ' : 'НАЧАЛО ВОЙНЫ']),
+    s: `${AN} объявляет войну государству ${TN}`,
+    t: `Сегодня утром войска государства <b>${AN}</b> пересекли границу. ` +
+      (allies.length ? `На защиту государства ${TN} встают союзники: ${alliesTxt}. ` : '') +
+      pick(['Дипломаты признают: эта война может перекроить карту мира.', 'Биржи обвалились, а посольства спешно эвакуируют персонал.', 'Мировые лидеры призывают стороны к сдержанности — но пушки уже говорят.']),
+  }, { popup: big ? 'all' : involved, log: true });
+  return true;
+}
+function isEurope(k) { const e = M.entities[k]; return e.capLon > -25 && e.capLon < 45 && e.capLat > 35 && e.capLat < 72; }
+
+function joinWar(h, enemy) {
+  if (!alive(enemy) || atWar(h, enemy)) return;
+  startWar(h, enemy, {});
 }
 
 function demobilizeIfIdle(x) {
@@ -351,41 +390,94 @@ function relocateStuck(k) {
   }
 }
 
+// Капитуляция: страна складывает оружие. Земли пока остаются как есть —
+// победитель-человек решает на мирной конференции (аннексия / вассал / только занятое), ИИ аннексирует сам.
 function capitulate(x) {
   const e = M.entities[x];
   const enemies = [...(G.foes[x] || [])];
-  // победитель — тот, кто занял больше всего земель
   const occ = new Map();
   for (let i = 0; i < GW * GH; i++) if (M.owner[i] === x && M.ctrl[i] !== x && G.foes[x].has(M.ctrl[i])) occ.set(M.ctrl[i], (occ.get(M.ctrl[i]) || 0) + 1);
   let winner = enemies.find(isHuman) ?? enemies[0];
   let best = -1;
-  for (const [k, n] of occ) if (n > best) { best = n; winner = k; }
-  for (let i = 0; i < GW * GH; i++) {
-    if (M.owner[i] !== x && M.ctrl[i] !== x) continue;
-    const c = M.ctrl[i];
-    if (c === x) setOwner(i, winner ?? x);
-    else setOwner(i, c);
-  }
+  for (const [k, n] of occ) if (n > best || (n === best && isHuman(k))) { best = n; winner = k; }
   G.armies = G.armies.filter(a => a.owner !== x);
   G.buildings = G.buildings.filter(b => b.owner !== x);
   G.training = G.training.filter(t => t.owner !== x);
+  G.plans = G.plans.filter(p => p.owner !== x);
   for (const en of enemies) removeWar(x, en);
-  G.ent[x].capitulated = true;
+  G.ent[x].capitulated = true; G.ent[x].mobilized = false; G.ent[x].focus = null;
   for (const en of enemies) demobilizeIfIdle(en);
   for (const en of enemies) if (isHuman(en)) G.ent[en].tension = Math.min(100, G.ent[en].tension + 5);
-  recount();
-  const wn = winner != null && winner >= 0 ? M.entities[winner].name : '—';
+  // вассалы капитулировавшего становятся свободными
+  for (const p of puppetsOf(x)) { G.ent[p].overlord = null; M.layerDirty = true; }
   if (isHuman(x)) {
     G.humans[x].defeated = true;
-    eventTo(x, { icon: '💀', title: 'ПОРАЖЕНИЕ', text: `Государство <b>${e.name}</b> капитулировало ${G.dateStr()}.<br><br>Дней у власти: ${G.day}.`, gameOver: true });
+    eventTo(x, { icon: '💀', title: 'ПОРАЖЕНИЕ', text: `Государство <b>${e.name}</b> капитулировало ${G.dateStr()}.<br><br>Судьбу страны решит победитель: <b>${winner != null ? M.entities[winner].name : '—'}</b>.`, gameOver: true });
     if (NET.mode === 'single') { G.over = true; G.paused = true; }
   }
-  for (const h of humanList()) {
-    if (h === x) continue;
-    if (enemies.includes(h)) {
-      eventTo(h, { icon: '🏳️', title: 'КАПИТУЛЯЦИЯ', text: `Правительство страны <b>${e.name}</b> подписало акт о безоговорочной капитуляции.<br><br>Территории переходят тем, кто их контролирует; остальное получает <b>${wn}</b>.` });
-    } else note(h, `${e.name} капитулировала`, 'info');
+  news({
+    i: '🏳️', h: 'КАПИТУЛЯЦИЯ', s: `${e.name} складывает оружие`,
+    t: `Правительство страны <b>${e.name}</b> подписало акт о безоговорочной капитуляции. Армия распущена, войска сдаются в плен.` +
+      (winner != null ? ` Судьба страны теперь в руках государства <b>${M.entities[winner].name}</b>.` : ''),
+  }, { popup: isMajor(x) ? 'all' : enemies.concat([x]).filter(isHuman), log: true });
+  if (winner != null && isHuman(winner)) {
+    G.ent[x].conference = winner;
+    eventTo(winner, {
+      icon: '🖋️', title: 'МИРНАЯ КОНФЕРЕНЦИЯ',
+      text: `<b>${e.name}</b> капитулировала. Как поступить с побеждённой страной?<ul>
+        <li><b>Аннексировать</b> — вся её территория становится нашей.</li>
+        <li><b>Сделать вассалом</b> — страна сохраняет земли, но подчиняется нам: даёт доход и воюет на нашей стороне.</li>
+        <li><b>Только занятые земли</b> — забираем то, что заняли войска, остальное остаётся независимым.</li></ul>
+        Решить можно и позже — в карточке страны.`,
+      conference: x,
+    });
+  } else resolveConference(winner ?? x, x, 'annex', true);
+  recount();
+  M.layerDirty = true;
+}
+
+function resolveConference(w, x, choice, auto) {
+  if (!auto && G.ent[x].conference !== w) return;
+  G.ent[x].conference = null;
+  const ex = M.entities[x], wn = M.entities[w].name;
+  for (let i = 0; i < GW * GH; i++) {
+    const o = M.owner[i], c = M.ctrl[i];
+    if (o !== x && c !== x) continue;
+    if (choice === 'annex') {
+      if (c === x || c === w) setOwner(i, w); else setOwner(i, c);
+    } else if (choice === 'puppet') {
+      if (o === x) { if (c === x || c === w) setOwner(i, x); else setOwner(i, c); }
+      else setOwner(i, o); // земли, которые занимала побеждённая страна, возвращаются владельцам
+    } else { // occupied
+      if (o === x) { if (c !== x) setOwner(i, c); }
+      else setOwner(i, o);
+    }
   }
+  if (choice === 'annex') {
+    G.ent[x].capitulated = true;
+    if (isHuman(w)) G.ent[w].tension = Math.min(100, G.ent[w].tension + 6);
+    news({ i: '🗺️', h: 'АННЕКСИЯ', s: `${ex.name} становится частью государства ${wn}`,
+      t: `Над правительственными зданиями страны <b>${ex.name}</b> подняты флаги государства <b>${wn}</b>. ${pick(['Карты мира придётся перепечатать.', 'Мировое сообщество выражает глубокую обеспокоенность.', 'Эпоха независимости этой страны подошла к концу.'])}` },
+    { popup: (isHuman(w) || isMajor(x)) ? 'all' : [], log: true });
+  } else {
+    G.ent[x].capitulated = false;
+    if (isHuman(x)) G.humans[x].defeated = false;
+    if (choice === 'puppet') {
+      G.ent[x].overlord = w;
+      G.ent[x].faction = G.ent[w].faction;
+      news({ i: '⛓️', h: 'НОВЫЙ ВАССАЛ', s: `${ex.name} переходит под протекторат государства ${wn}`,
+        t: `По условиям мирного договора <b>${ex.name}</b> сохраняет свои границы, но внешняя политика и армия отныне подчиняются государству <b>${wn}</b>.` },
+      { popup: isHuman(w) || isHuman(x) ? 'all' : [], log: true });
+      eventTo(x, { icon: '⛓️', title: 'МЫ — ВАССАЛ', text: `По условиям мира <b>${ex.name}</b> становится вассалом государства <b>${wn}</b>. Мы снова управляем страной, но воюем на стороне сюзерена.<br><br>Объявив войну сюзерену, можно начать войну за независимость.` });
+    } else {
+      news({ i: '🕊️', h: 'МИРНЫЙ ДОГОВОР', s: `${ex.name} теряет часть территорий`,
+        t: `<b>${wn}</b> забирает занятые земли. Остальная часть страны <b>${ex.name}</b> сохраняет независимость.` },
+      { popup: isHuman(w) || isHuman(x) ? [w, x].filter(isHuman) : [], log: true });
+    }
+  }
+  recount(); relocateStuck(w);
+  M.layerDirty = true;
+  if (typeof NET !== 'undefined') NET.dirty = true;
 }
 
 function warTallies(h) {
@@ -415,6 +507,9 @@ function makePeace(a, b) {
   removeWar(a, b);
   demobilizeIfIdle(a); demobilizeIfIdle(b);
   recount(); relocateStuck(a); relocateStuck(b);
+  news({ i: '🕊️', h: 'МИР ПОДПИСАН', s: `${M.entities[a].name} и ${M.entities[b].name} прекращают войну`,
+    t: `Стороны подписали мирный договор. Каждая сохраняет земли, которые контролирует. ${pick(['Беженцы начинают возвращаться домой.', 'Надолго ли этот мир — покажет время.', 'Солдаты возвращаются по домам.'])}` },
+  { popup: [a, b].filter(isHuman), log: isHuman(a) || isHuman(b) || isMajor(a) || isMajor(b) });
 }
 
 function offerPeace(h, x) {
@@ -458,7 +553,8 @@ function checkWars() {
     let cTot = 0, cHeld = 0;
     for (const c of M.cities) if (c.ent0 === x) { cTot++; if (M.ctrl[c.cell] === x) cHeld++; }
     const cityRatio = cTot ? cHeld / cTot : 1;
-    if (ratio < 0.25 || (capLost && (ratio < 0.6 || cityRatio < 0.45))) capitulate(x);
+    const vsHuman = [...G.foes[x]].some(isHuman);
+    if (vsHuman ? (ratio < 0.25 || (capLost && (ratio < 0.6 || cityRatio < 0.45))) : (ratio < 0.3 || (capLost && ratio < 0.45))) capitulate(x);
   }
   for (const h of humanList()) {
     const s = G.ent[h];
@@ -513,6 +609,12 @@ function captureCell(i, k) {
     if (c.capital && c.ent !== k) toastTo(k, `Пала столица: ${c.name}!`, 'good');
     note(prev, `Потерян город ${c.name}`, 'bad');
     if (isHuman(prev) && c.cell === G.ent[prev].capCell) toastTo(prev, `Враг взял нашу столицу — ${c.name}!`, 'bad');
+    if (c.capital && c.ent === prev && prev >= 0 && G.day - (c.newsDay ?? -99) > 30) {
+      c.newsDay = G.day;
+      news({ i: '🏛️', h: 'ПАЛА СТОЛИЦА', s: `Войска государства ${M.entities[k].name} вошли в город ${c.name}`,
+        t: `После ожесточённых боёв столица страны <b>${M.entities[prev].name}</b> — <b>${c.name}</b> — перешла под контроль государства <b>${M.entities[k].name}</b>. ${pick(['Правительство эвакуировано.', 'Над городом поднимается дым.', 'Это может решить исход войны.'])}` },
+      { popup: (isHuman(k) || isHuman(prev)) ? [k, prev].filter(isHuman) : (isMajor(prev) ? 'all' : []), log: isHuman(k) || isHuman(prev) || isMajor(prev) });
+    }
   }
 }
 
@@ -545,10 +647,14 @@ function enemyFortNear(a) {
 
 // ---------- бой ----------
 function power(a) {
-  return a.str * (0.25 + 0.75 * a.org) * G.ent[a.owner].q * (isHuman(a.owner) ? 1 : AI_MULT[G.difficulty]);
+  const s = G.ent[a.owner];
+  return a.str * (0.25 + 0.75 * a.org) * s.q * (1 + ((s.mod && s.mod.attack) || 0)) *
+    (a.sup === false ? 0.65 : 1) * (isHuman(a.owner) ? 1 : AI_MULT[G.difficulty]);
 }
 function defMod(a) {
-  let m = 1;
+  const s = G.ent[a.owner];
+  let m = 1 + ((s.mod && s.mod.defense) || 0);
+  if (a.sup === false) m *= 0.8;
   const i = cellOf(a.lon, a.lat);
   if (!a.path.length) m *= 1.15 + Math.min(0.3, (a.still || 0) * 0.02); // окапывание
   if (i >= 0 && M.ctrl[i] === a.owner) m *= 1.1;
@@ -579,7 +685,9 @@ function combat() {
     if (!a._t) continue;
     const b = a._t;
     a.target = b.id;
-    dmg.set(b, (dmg.get(b) || 0) + power(a) * 0.018 * rnd(0.8, 1.2) / defMod(b));
+    const wb = (G.ent[a.owner].warBonus && G.ent[a.owner].warBonus[b.owner]) || 0;
+    const aiOnly = !isHuman(a.owner) && !isHuman(b.owner) ? 0.45 : 1; // войны ИИ между собой идут медленнее
+    dmg.set(b, (dmg.get(b) || 0) + power(a) * (1 + wb) * aiOnly * 0.018 * rnd(0.8, 1.2) / defMod(b));
     const key = a.id < b.id ? a.id + ':' + b.id : b.id + ':' + a.id;
     if (!seen.has(key)) { seen.add(key); G.battles.push([a.id, b.id]); }
   }
@@ -672,11 +780,17 @@ function moveArmy(a) {
 }
 
 function regen() {
-  for (const a of G.armies) {
+  for (const a of [...G.armies]) {
+    if (a.sup === false) { // окружение: без пополнения, теряет организацию и людей
+      a.org = Math.max(0, a.org - 0.02);
+      a.str -= a.str * 0.005 * Math.min(1, (a.oos || 1) / 7);
+      if (a.str < Math.max(800, a.maxStr * 0.04)) destroyArmy(a);
+      continue;
+    }
     if (a.target) continue;
     const i = cellOf(a.lon, a.lat);
     const own = i >= 0 && M.ctrl[i] === a.owner;
-    a.org = Math.min(1, a.org + (own ? 0.05 : 0.022));
+    a.org = Math.min(1, a.org + (own ? 0.05 : 0.022) * (1 + ((G.ent[a.owner].mod && G.ent[a.owner].mod.org) || 0)));
     if (!own || a.str >= a.maxStr) continue;
     const ee = G.ent[a.owner];
     if (isHuman(a.owner)) {
@@ -695,6 +809,10 @@ function regen() {
 function aiArmy(a) {
   if (a.retreating || a.target) return;
   const fo = G.foes[a.owner]; if (!fo || !fo.size) return;
+  if (a.sup === false && G.sup) { // прорыв к своим
+    const j = nearestCell(a, 15, i => G.sup[i] && (M.ctrl[i] === a.owner || (G.hasAccess(a.owner, M.ctrl[i]) && !fo.has(M.ctrl[i]))));
+    if (j >= 0) { a.path = [[cellLon(j), cellLat(j)]]; return; }
+  }
   let best = null, bd = 1e9;
   for (const b of G.armies) if (fo.has(b.owner)) { const d = geoDist(a.lon, a.lat, b.lon, b.lat); if (d < bd) { bd = d; best = b; } }
   // 1. атаковать ближнюю вражескую армию
@@ -989,7 +1107,9 @@ function sellGold(who, t) {
 function economy() {
   for (const h of humanList()) {
     const s = G.ent[h]; if (s.capitulated) continue;
-    s.income = 0.05 + s.factories * 0.075 + builtCount(h, 'factory') * 0.12 + (G.conq ? G.conq[h] : 0);
+    let pup = 0;
+    for (const p of puppetsOf(h)) pup += G.ent[p].factories * 0.075 * 0.3;
+    s.income = (0.05 + s.factories * 0.075 + builtCount(h, 'factory') * 0.12 + (G.conq ? G.conq[h] : 0)) * (1 + (s.mod.income || 0)) * (s.overlord != null ? 0.8 : 1) + pup;
     s.upkeep = personnelOf(h) / 1e5 * 0.012;
     s.money += s.income - s.upkeep;
     s.gold += builtCount(h, 'mine') * 0.25;
@@ -1004,7 +1124,7 @@ function construction() {
     if (slots[b.owner] === undefined) slots[b.owner] = buildSlots(b.owner);
     if (slots[b.owner] <= 0) continue;
     slots[b.owner]--;
-    b.progress++;
+    b.progress = Math.min(BUILD[b.type].days, b.progress + 1 + ((G.ent[b.owner].mod && G.ent[b.owner].mod.build) || 0));
     if (b.progress >= BUILD[b.type].days) { b.done = true; note(b.owner, `Построено: ${BUILD[b.type].name}`, 'good'); }
   }
   for (const t of G.training) {
@@ -1046,6 +1166,8 @@ function tick() {
   for (const a of G.armies) { a.plon = a.lon; a.plat = a.lat; }
   economy();
   construction();
+  focusTick();
+  computeSupply();
   combat();
   for (const a of G.armies) moveArmy(a);
   for (const a of G.armies) if (!a.target && !a.retreating) captureAround(a);
@@ -1055,6 +1177,184 @@ function tick() {
   checkWars();
   cleanupPlans();
   tensionEvents();
+  aiDiplomacy();
+}
+
+// ---------- снабжение и окружения ----------
+// Источники снабжения: столицы, свои города и порты. Снабжение идёт по связной территории
+// своей страны и союзников. Армия вне связной территории — в окружении.
+function computeSupply() {
+  const N = GW * GH, C = M.ctrl;
+  if (!G.wars.size) { for (const a of G.armies) { a.sup = true; a.oos = 0; } return; }
+  if (!G.sup) { G.sup = new Uint8Array(N); G.supQ = new Int32Array(N); }
+  if (M.cities.length && M.cities[0].port === undefined) {
+    for (const c of M.cities) {
+      const r = (c.cell / GW) | 0, col = c.cell % GW;
+      c.port = [c.cell - GW, c.cell + GW, r * GW + (col + 1) % GW, r * GW + (col - 1 + GW) % GW].some(j => j >= 0 && j < N && M.owner0[j] < 0);
+    }
+  }
+  const S = G.sup, q = G.supQ;
+  S.fill(0);
+  let h = 0, t = 0;
+  const push = i => { if (i >= 0 && C[i] >= 0 && !S[i]) { S[i] = 1; q[t++] = i; } };
+  for (let k = 0; k < G.ent.length; k++) { const cc = G.ent[k].capCell; if (cc >= 0 && C[cc] === k) push(cc); }
+  for (const c of M.cities) { const k = C[c.cell]; if (k >= 0 && (k === c.ent0 || c.port)) push(c.cell); }
+  while (h < t) {
+    const i = q[h++], k = C[i], r = (i / GW) | 0, col = i % GW;
+    const nb = [r > 0 ? i - GW : -1, r < GH - 1 ? i + GW : -1, r * GW + (col + 1) % GW, r * GW + (col - 1 + GW) % GW];
+    for (const j of nb) {
+      if (j < 0 || S[j]) continue;
+      const kj = C[j];
+      if (kj < 0) continue;
+      if (kj === k || (G.hasAccess(k, kj) && !atWar(k, kj))) { S[j] = 1; q[t++] = j; }
+    }
+  }
+  for (const a of G.armies) {
+    const was = a.sup !== false;
+    a.sup = armySupplied(a);
+    if (!a.sup) {
+      a.oos = (a.oos || 0) + 1;
+      if (was) {
+        note(a.owner, `⛔ ${a.name} в окружении — нет снабжения!`, 'bad');
+        for (const e of G.foes[a.owner] || []) note(e, `Вражеская ${a.name} (${M.entities[a.owner].name}) попала в окружение`, 'good');
+      }
+    } else {
+      if ((a.oos || 0) > 2) note(a.owner, `${a.name}: снабжение восстановлено`, 'good');
+      a.oos = 0;
+    }
+  }
+}
+function armySupplied(a) {
+  const i = cellOf(a.lon, a.lat);
+  if (i < 0 || M.ctrl[i] < 0) return true; // в море — снабжение флотом
+  const k = a.owner, c = M.ctrl[i], S = G.sup;
+  if (S[i] && (c === k || !atWar(k, c))) return true;
+  if (c !== k && !atWar(k, c) && !G.hasAccess(k, c)) return true; // нейтральная земля
+  const r = (i / GW) | 0, col = i % GW;
+  for (let dr = -1; dr <= 1; dr++) for (let dc = -1; dc <= 1; dc++) {
+    const rr = r + dr; if (rr < 0 || rr >= GH) continue;
+    const j = rr * GW + ((col + dc) % GW + GW) % GW;
+    const cj = M.ctrl[j];
+    if (S[j] && cj >= 0 && (cj === k || (G.hasAccess(k, cj) && !atWar(k, cj)))) return true;
+  }
+  return false;
+}
+
+// ---------- национальные фокусы ----------
+function startFocus(k, id) {
+  const s = G.ent[k], f = focusById(k, id);
+  if (!f || s.focus || !focusAvailable(k, f)) return;
+  s.focus = { id: f.id, p: 0, days: f.days };
+  note(k, `Начат национальный фокус: «${f.name}» (${f.days} дн.)`, 'info');
+}
+function focusTick() {
+  for (let k = 0; k < G.ent.length; k++) {
+    const s = G.ent[k];
+    if (s.capitulated) continue;
+    if (!s.focus) {
+      if (!isHuman(k) && s.aiFocus && (G.day + k) % 7 === 0 && G.ownedCount[k] > 0) {
+        const av = focusTree(k).filter(f => focusAvailable(k, f));
+        if (av.length) {
+          const nat = av.filter(f => f.national);
+          const f = nat.length && Math.random() < 0.5 ? pick(nat) : pick(av);
+          s.focus = { id: f.id, p: 0, days: f.days };
+        }
+      }
+      continue;
+    }
+    s.focus.p++;
+    if (s.focus.p >= s.focus.days) completeFocus(k);
+  }
+}
+function completeFocus(k) {
+  const s = G.ent[k], f = focusById(k, s.focus.id);
+  s.focus = null;
+  if (!f) return;
+  s.done.push(f.id);
+  applyFocus(k, f);
+  const name = M.entities[k].name;
+  const n = {
+    i: f.icon, h: f.name.toUpperCase(), s: `${name}: национальный фокус выполнен`,
+    t: `Правительство государства <b>${name}</b> объявило о завершении программы «${f.name}». ${focusDesc(f.eff).join('; ')}.`,
+  };
+  if (isHuman(k)) { note(k, `Фокус выполнен: «${f.name}»`, 'good'); news(n, { popup: [k], log: true }); }
+  else if (f.national || f.big) news(n, { popup: [], log: false });
+}
+function applyFocus(k, f) {
+  const e = f.eff, s = G.ent[k], ent = M.entities[k], human = isHuman(k);
+  if (e.factories) s.factories += e.factories;
+  if (e.money) s.money += e.money;
+  if (e.gold) s.gold += e.gold;
+  if (e.manpowerPct) s.manpower += ent.pop * 1e6 * e.manpowerPct;
+  if (e.quality) s.q *= 1 + e.quality;
+  for (const m of ['attack', 'defense', 'income', 'build', 'org']) if (e[m]) s.mod[m] = (s.mod[m] || 0) + e[m];
+  if (e.tension) s.tension = clamp(s.tension + e.tension, 0, 100);
+  if (e.aaLevel) s.aa = Math.min(0.85, s.aa + e.aaLevel);
+  if (e.warBonus) { const t = M.byKey[e.warBonus.target]; if (t) s.warBonus[t.idx] = (s.warBonus[t.idx] || 0) + e.warBonus.v; }
+  if (e.army) {
+    const size = Math.round(clamp(ent.armyK * 1000 * e.army.pct, e.army.min || 10000, e.army.max || 150000));
+    if (human || s.mobilized) {
+      const cs = citiesCtrlBy(k);
+      if (cs.length) { const a = makeArmy(k, cs[0].lon + rnd(-0.3, 0.3), cs[0].lat + rnd(-0.3, 0.3), size); a.org = 0.7; note(k, `Сформирована ${a.name} (${fmtPeople(size)})`, 'good'); }
+    } else s.extraArmy += size;
+  }
+  if (human) for (const [t, n] of [['fort', e.forts], ['aa', e.aa], ['launcher', e.launchers], ['mine', e.mines]]) if (n) autoBuild(k, t, n);
+}
+function autoBuild(k, type, n) {
+  let pts;
+  if (type === 'fort') {
+    const others = new Set(); for (const e of M.entities) if (e.idx !== k) others.add(e.idx);
+    pts = spread(frontier(new Set([k]), others).cells, n);
+  } else {
+    pts = citiesCtrlBy(k).filter(c => M.owner[c.cell] === k).map(c => [c.lon, c.lat]);
+    if (!pts.length && G.ent[k].capCell >= 0) pts = [[cellLon(G.ent[k].capCell), cellLat(G.ent[k].capCell)]];
+  }
+  let placed = 0;
+  for (let tries = 0; tries < n * 12 && placed < n && pts.length; tries++) {
+    const p = pts[tries % pts.length];
+    const lon = wrapLon(p[0] + rnd(-0.6, 0.6)), lat = p[1] + rnd(-0.5, 0.5);
+    const i = cellOf(lon, lat);
+    if (i < 0 || M.ctrl[i] !== k || M.owner[i] !== k) continue;
+    if (G.buildings.some(b => geoDist(b.lon, b.lat, lon, lat) < 0.35)) continue;
+    G.buildings.push({ id: G.nextId++, owner: k, type, lon, lat, cell: i, progress: BUILD[type].days, done: true, cd: 0 });
+    placed++;
+  }
+  if (placed) note(k, `Построено бесплатно: ${BUILD[type].name} ×${placed}`, 'good');
+}
+
+// ---------- живой мир: ИИ сам начинает и заканчивает войны ----------
+function aiDiplomacy() {
+  if (!G.opts.living || G.day % 30 !== 10) return;
+  for (const key of [...G.wars]) {
+    const [a, b] = key.split(':').map(Number);
+    if (isHuman(a) || isHuman(b) || !atWar(a, b)) continue;
+    const dur = G.day - (G.warStart[key] || 0);
+    if (dur < 75) continue;
+    let ab = 0, ba = 0;
+    for (let i = 0; i < GW * GH; i++) { const o = M.owner[i]; if (o === b && M.ctrl[i] === a) ab++; else if (o === a && M.ctrl[i] === b) ba++; }
+    const ra = ab / Math.max(1, G.ownedCount[b]), rb = ba / Math.max(1, G.ownedCount[a]);
+    if (ra > 0.3 || rb > 0.3 || dur > 360 || (dur > 120 && Math.random() < 0.3)) makePeace(a, b);
+  }
+  let aiPairs = 0;
+  for (const key of G.wars) { const [a, b] = key.split(':').map(Number); if (!isHuman(a) && !isHuman(b)) aiPairs++; }
+  if (aiPairs >= 5 || G.day < 20 || Math.random() > 0.3) return;
+  const cands = [];
+  for (const [ak, bk, w] of FLASHPOINTS) {
+    const A = M.byKey[ak], B = M.byKey[bk];
+    if (!A || !B) continue;
+    const a = A.idx, b = B.idx;
+    if (!alive(a) || !alive(b) || atWar(a, b) || isHuman(a) || G.ent[a].overlord != null || G.ent[b].overlord === a) continue;
+    const fb = G.ent[b].faction;
+    if (fb && fb === G.ent[a].faction) continue;
+    if (fb && G.opts.alliances && !M.entities.some(e => G.ent[e.idx].faction === fb && isHuman(e.idx)) && M.entities.filter(e => G.ent[e.idx].faction === fb).length > 6) continue;
+    let ww = w;
+    if (isHuman(b)) { if (G.day < 120) continue; ww *= 0.4; }
+    if (G.foes[a] && G.foes[a].size) ww *= 0.3;
+    cands.push([a, b, ww]);
+  }
+  if (!cands.length) return;
+  let r = Math.random() * cands.reduce((s, c) => s + c[2], 0);
+  for (const [a, b, w] of cands) { r -= w; if (r <= 0) { startWar(a, b, {}); break; } }
 }
 
 // ---------- команды игроков (единая точка входа, проверяется на хосте) ----------
@@ -1084,6 +1384,9 @@ function applyCommand(cmd, who) {
       if (n) toastTo(who, `Мир подписан с ${n} странами`, 'good'); break;
     }
     case 'peaceReply': peaceReply(who, +cmd.from, !!cmd.accept); break;
+    case 'focus': startFocus(who, String(cmd.id)); break;
+    case 'conference': if (['annex', 'puppet', 'occupied'].includes(cmd.choice)) resolveConference(who, +cmd.target, cmd.choice); break;
+    case 'joinWar': if (M.entities[cmd.target]) joinWar(who, +cmd.target); break;
     case 'pause': if (!G.over) G.paused = !G.paused; break;
     case 'setPause': G.paused = !!cmd.v; break;
     case 'speed': if (NET.mode === 'single' || who === G.me) G.speed = clamp(+cmd.s || 2, 1, 5); break;

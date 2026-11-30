@@ -7,7 +7,7 @@ const esc = s => String(s).replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;
 
 const UI = {
   state: 'loading', selMode: 'single', panel: null, mode: null, buildType: null,
-  selCountry: -1, difficulty: 1, optAlliances: true, optConflicts: true,
+  selCountry: -1, difficulty: 1, optAlliances: true, optConflicts: true, optLiving: true, focusOpen: false,
   mouse: { x: 0, y: 0 }, pan: null, drag: null, drawing: null, box: null,
   infoEnt: -1, drift: 1, lastPanelRender: 0, tickCount: 0,
 };
@@ -45,6 +45,19 @@ UI.event = function (ev) {
     if (ev.peaceFrom !== undefined) {
       const from = ev.peaceFrom;
       ev.buttons = [['Принять мир', () => sendCommand({ type: 'peaceReply', from, accept: true }), 'green'], ['Отклонить', () => sendCommand({ type: 'peaceReply', from, accept: false })]];
+    } else if (ev.conference !== undefined) {
+      const t = ev.conference;
+      ev.buttons = [
+        ['Аннексировать', () => sendCommand({ type: 'conference', target: t, choice: 'annex' }), 'red'],
+        ['Сделать вассалом', () => sendCommand({ type: 'conference', target: t, choice: 'puppet' }), 'gold'],
+        ['Только занятые земли', () => sendCommand({ type: 'conference', target: t, choice: 'occupied' })],
+        ['Решить позже', null],
+      ];
+    } else if (ev.callToArms !== undefined) {
+      const t = ev.callToArms;
+      ev.buttons = [['Вступить в войну', () => sendCommand({ type: 'joinWar', target: t }), 'red'], ['Остаться в стороне', null]];
+    } else if (ev.news) {
+      ev.buttons = [[pick(['Интересно…', 'Мир уже не будет прежним', 'Это изменит всё', 'Понятно', 'Тревожные новости']), null, 'gold']];
     } else if (ev.gameOver) {
       ev.buttons = NET.mode === 'mp' ? [['Наблюдать', null], ['Выйти в меню', () => leaveGame(), 'red']] : [['Главное меню', () => UI.toMenu()]];
     } else ev.buttons = [['OK', null]];
@@ -56,9 +69,18 @@ UI.event = function (ev) {
 };
 function showEvent() {
   const ev = evQueue[0]; if (!ev) return;
-  $('evTitle').textContent = ev.title;
-  $('evPic').textContent = ev.icon || '📜';
-  $('evText').innerHTML = ev.text;
+  $('modal').classList.toggle('news', !!ev.news);
+  if (ev.news) {
+    const n = ev.news;
+    $('evTitle').innerHTML = '<span class="np-mast">ВЕСТИ МИРА</span>';
+    $('evPic').textContent = n.i || '📰';
+    $('evText').innerHTML = `<div class="np-date">${esc(n.d || '')} · экстренный выпуск · цена 5 коп.</div>
+      <div class="np-head">${n.h}</div><div class="np-sub">${n.s || ''}</div><div class="np-body">${n.t || ''}</div>`;
+  } else {
+    $('evTitle').textContent = ev.title;
+    $('evPic').textContent = ev.icon || '📜';
+    $('evText').innerHTML = ev.text;
+  }
   const bb = $('evBtns'); bb.innerHTML = '';
   ev.buttons.forEach(([label, fn, cls], i) => {
     const b = document.createElement('button');
@@ -75,6 +97,16 @@ function closeEvent(fn) {
   if (fn) fn();
   if (evQueue.length) showEvent();
 }
+
+// ---------- газета ----------
+UI.newsArchive = [];
+UI.news = function (n, popup, log) {
+  UI.newsArchive.unshift(n);
+  if (UI.newsArchive.length > 60) UI.newsArchive.pop();
+  if (log) UI.log(`📰 <b style="color:#e3c878">${n.h}</b> — ${n.s || ''}`, 'info');
+  if (popup && UI.state === 'game') UI.event({ news: n });
+  if (UI.panel === 'news') renderPanel();
+};
 
 // ---------- чат ----------
 UI.chat = function (name, text) {
@@ -111,7 +143,10 @@ UI.updateTop = function () {
     ['🌡️', `${Math.round(s.tension)}%`, 'напряжённость', 'Мировая напряжённость: чем выше, тем вероятнее, что соседи нападут на вас'],
     ['⚔️', `${nWars}`, 'войн', 'Количество противников'],
   ];
-  $('tbRes').innerHTML = res.map(r => `<div class="res" title="${r[3]}"><span class="ic">${r[0]}</span><div><div class="val">${r[1]}</div><div class="lbl">${r[2]}</div></div></div>`).join('');
+  const cf = s.focus && focusById(P, s.focus.id);
+  res.unshift(['🎯', cf ? cf.name : 'Нет фокуса', cf ? `${s.focus.days - s.focus.p} дн.` : '<span class="delta neg">выберите (N)</span>', 'Национальный фокус — нажмите, чтобы открыть дерево (N)']);
+  $('tbRes').innerHTML = res.map((r, i) => `<div class="res ${i === 0 ? 'focus-res' : ''}" title="${r[3]}"><span class="ic">${r[0]}</span><div><div class="val">${r[1]}</div><div class="lbl">${r[2]}</div></div></div>`).join('');
+  if (UI.focusOpen) renderFocus();
   $('tbDate').textContent = G.dateStr();
   $('dateBox').classList.toggle('paused', G.paused);
   [...$('speedPips').children].forEach((p, i) => p.classList.toggle('on', i < G.speed));
@@ -162,8 +197,9 @@ function setMode(m, buildType) {
 
 // ---------- боковые панели ----------
 function togglePanel(name) {
+  if (name === 'focus') return toggleFocus();
   UI.panel = UI.panel === name ? null : name;
-  document.querySelectorAll('#leftbar [data-panel]').forEach(b => b.classList.toggle('on', b.dataset.panel === UI.panel));
+  document.querySelectorAll('#leftbar [data-panel]').forEach(b => { if (b.dataset.panel !== 'focus') b.classList.toggle('on', b.dataset.panel === UI.panel); });
   $('sidePanel').classList.toggle('hidden', !UI.panel);
   if (UI.panel) renderPanel();
 }
@@ -173,7 +209,7 @@ function renderPanel() {
   const sp = $('sidePanel');
   const oldBody = sp.querySelector('.side-body');
   const st = oldBody ? oldBody.scrollTop : 0;
-  const titles = { build: 'Строительство', army: 'Вооружённые силы', war: 'Войны и дипломатия', eco: 'Экономика' };
+  const titles = { build: 'Строительство', army: 'Вооружённые силы', war: 'Войны и дипломатия', eco: 'Экономика', news: 'Вести мира' };
   let h = '';
   const P = G.me, s = me();
   if (UI.panel === 'build') {
@@ -192,7 +228,7 @@ function renderPanel() {
     if (!q.length) h += `<div class="note">Очередь пуста. Выберите постройку и нажмите на свою территорию.</div>`;
     q.forEach((b, i) => {
       const d = BUILD[b.type], pct = b.progress / d.days * 100;
-      h += `<div class="qrow"><span>${d.icon}</span><div>${d.name}${i >= slots ? ' <span class="note">(ожидает)</span>' : ''}<div class="pbar"><i style="width:${pct}%"></i></div></div><span class="note">${d.days - b.progress} дн.</span></div>`;
+      h += `<div class="qrow"><span>${d.icon}</span><div>${d.name}${i >= slots ? ' <span class="note">(ожидает)</span>' : ''}<div class="pbar"><i style="width:${pct}%"></i></div></div><span class="note">${Math.ceil(d.days - b.progress)} дн.</span></div>`;
     });
     h += `<div class="sec-title">Построено</div>`;
     h += Object.entries(BUILD).map(([t, d]) => `<div class="kv"><span>${d.icon} ${d.name}</span><span>${builtCount(P, t)}</span></div>`).join('');
@@ -209,7 +245,7 @@ function renderPanel() {
     h += `<div class="sec-title">Армии (${mine.length}) · ${fmtPeople(personnelOf(P))}</div>`;
     if (!mine.length) h += `<div class="note">У вас нет армий.</div>`;
     for (const a of mine) {
-      const status = a.retreating ? 'Отступает' : a.target ? 'В бою' : a.path.length ? (a.planId ? 'По плану' : 'На марше') : 'Оборона';
+      const status = (a.sup === false ? '⛔ Окружена · ' : '') + (a.retreating ? 'Отступает' : a.target ? 'В бою' : a.path.length ? (a.planId ? 'По плану' : 'На марше') : 'Оборона');
       h += `<div class="arow ${G.selected.has(a.id) ? 'sel' : ''}" data-act="selarmy" data-id="${a.id}">
         <div><div class="an">${a.name}</div><div class="as">${status} · ${fmtPeople(a.str)}</div>
         <div class="pbar org"><i style="width:${a.org * 100}%"></i></div><div class="pbar str"><i style="width:${a.str / a.maxStr * 100}%"></i></div></div>
@@ -244,10 +280,28 @@ function renderPanel() {
       const mem = M.entities.filter(e => G.ent[e.idx].faction === s.faction && e.idx !== P && !G.ent[e.idx].capitulated);
       h += `<div class="note">${factionBadge(s.faction)} Членов: ${mem.length + 1}. Союзники дают военный доступ через свою территорию.</div>`;
     } else h += `<div class="note">Вы не состоите в альянсе.</div>`;
-    if (G.worldWars.length) {
-      h += `<div class="sec-title">Конфликты в мире</div>`;
-      for (const [a, b] of G.worldWars) h += `<div class="kv"><span>${M.entities[a].name} ⚔ ${M.entities[b].name}</span><span class="neg">идёт война</span></div>`;
+    const conflicts = G.worldWars.map(w => w.slice());
+    for (const key of G.wars) { const [a, b] = key.split(':').map(Number); if (a !== P && b !== P) conflicts.push([a, b]); }
+    if (conflicts.length) {
+      h += `<div class="sec-title">Конфликты в мире (${conflicts.length})</div>`;
+      for (const [a, b] of conflicts.slice(0, 20)) h += `<div class="kv"><span>${M.entities[a].name} ⚔ ${M.entities[b].name}</span><span class="neg">война</span></div>`;
+      if (conflicts.length > 20) h += `<div class="note">…и ещё ${conflicts.length - 20}</div>`;
     }
+    const puppets = puppetsOf(P);
+    if (puppets.length) {
+      h += `<div class="sec-title">Наши вассалы (${puppets.length})</div>`;
+      for (const p of puppets) h += `<div class="kv"><span>${flagImg(M.entities[p], 'flag mini')} ${M.entities[p].name}</span><span class="pos">+${fmtB(G.ent[p].factories * 0.075 * 0.3)}/день</span></div>`;
+    }
+    const conf = G.ent.map((v, k) => k).filter(k => G.ent[k].conference === P);
+    if (conf.length) {
+      h += `<div class="sec-title">Ожидают решения конференции</div>`;
+      for (const k of conf) h += `<div class="kv"><span>🖋️ ${M.entities[k].name}</span><button class="btn small" data-act="show" data-id="${k}">Решить</button></div>`;
+    }
+  } else if (UI.panel === 'news') {
+    if (!UI.newsArchive.length) h += `<div class="note">Пока новостей нет. Здесь появятся войны, капитуляции, аннексии и национальные фокусы со всего мира.</div>`;
+    UI.newsArchive.forEach((n, i) => {
+      h += `<div class="news-row" data-act="readnews" data-id="${i}"><span class="ni">${n.i || '📰'}</span><div><div class="nh">${n.h}</div><div class="ns">${n.s || ''}</div><div class="nd">${esc(n.d || '')}</div></div></div>`;
+    });
   } else if (UI.panel === 'eco') {
     const bf = builtCount(P, 'factory'), bm = builtCount(P, 'mine');
     const net = s.income - s.upkeep;
@@ -290,11 +344,63 @@ $('sidePanel').addEventListener('pointerdown', e => {
     case 'peace': sendCommand({ type: 'peace', target: id }); break;
     case 'peaceall': sendCommand({ type: 'peaceall' }); break;
     case 'show': { const e2 = M.entities[id]; centerOn(e2.label ? e2.label.lon : e2.capLon, e2.label ? e2.label.lat : e2.capLat); openInfo(id); break; }
+    case 'readnews': { const n = UI.newsArchive[id]; if (n) UI.event({ news: n }); return; }
     case 'sell5': sendCommand({ type: 'sell', t: 5 }); break;
     case 'sell20': sendCommand({ type: 'sell', t: 20 }); break;
     case 'sellall': sendCommand({ type: 'sell', t: Math.floor(me().gold) }); break;
   }
   setTimeout(renderPanel, 0);
+});
+
+// ---------- национальные фокусы (дерево как в HOI4) ----------
+function toggleFocus(force) {
+  UI.focusOpen = force !== undefined ? force : !UI.focusOpen;
+  $('focusPanel').classList.toggle('hidden', !UI.focusOpen);
+  document.querySelectorAll('#leftbar [data-panel="focus"]').forEach(b => b.classList.toggle('on', UI.focusOpen));
+  if (UI.focusOpen) renderFocus();
+}
+function renderFocus() {
+  if (!UI.focusOpen || G.me < 0) return;
+  const P = G.me, s = me(), tree = focusTree(P);
+  const W = 150, H = 112, X0 = 18, Y0 = 16;
+  const pos = f => [X0 + f.x * W, Y0 + f.y * H];
+  let lines = '';
+  for (const f of tree) for (const r of f.req) for (const alt of r.split('|')) {
+    const pf = tree.find(t => t.id === alt); if (!pf) continue;
+    const [x1, y1] = pos(pf), [x2, y2] = pos(f);
+    const done = (s.done || []).includes(alt);
+    lines += `<path d="M${x1 + 60},${y1 + 78} C${x1 + 60},${y1 + 98} ${x2 + 60},${y2 - 20} ${x2 + 60},${y2}" class="${done ? 'done' : ''} ${r.includes('|') ? 'alt' : ''}"/>`;
+  }
+  let nodes = '';
+  const cur = s.focus;
+  for (const f of tree) {
+    const [x, y] = pos(f);
+    const done = (s.done || []).includes(f.id);
+    const active = cur && cur.id === f.id;
+    const avail = !done && !active && focusAvailable(P, f);
+    const cls = done ? 'done' : active ? 'active' : avail ? (cur ? 'avail wait' : 'avail') : 'locked';
+    const tip = `${f.name}\n${f.days} дней\n\n${focusDesc(f.eff).join('\n')}${f.req.length ? '\n\nТребует: ' + f.req.map(r => r.split('|').map(id => (tree.find(t => t.id === id) || {}).name).join(' или ')).join(', ') : ''}`;
+    nodes += `<div class="fnode ${cls} ${f.national ? 'nat' : ''}" style="left:${x}px;top:${y}px" data-focus="${f.id}" title="${esc(tip)}">
+      <div class="fi">${f.icon}</div><div class="fn">${f.name}</div>
+      <div class="fd">${done ? '✓ выполнен' : active ? `${cur.days - cur.p} дн.` : `${f.days} дн.`}</div>
+      ${active ? `<div class="pbar"><i style="width:${cur.p / cur.days * 100}%"></i></div>` : ''}</div>`;
+  }
+  const curF = cur && focusById(P, cur.id);
+  const hasNat = tree.some(f => f.national);
+  $('focusPanel').innerHTML = `<div class="panel-h">Национальные фокусы — ${M.entities[P].name}</div><button class="side-close" data-act="fclose">✕</button>
+    <div class="focus-top">${curF ? `Сейчас: <b>${curF.icon} ${curF.name}</b> — осталось ${cur.days - cur.p} дн.` : '<span class="neg">Фокус не выбран — нажмите на доступный (яркий) фокус</span>'} · выполнено: ${(s.done || []).length} из ${tree.length}</div>
+    <div class="focus-scroll"><div class="focus-tree" style="width:${X0 + (hasNat ? 8.6 : 7) * W}px;height:${Y0 + 5 * H}px">
+      ${hasNat ? `<div class="nat-label" style="left:${X0 + 7.4 * W - 6}px">Национальная ветка</div>` : ''}
+      <svg class="flines" width="100%" height="100%">${lines}</svg>${nodes}</div></div>`;
+}
+$('focusPanel').addEventListener('pointerdown', e => {
+  if (e.button !== 0) return;
+  if (e.target.closest('[data-act="fclose"]')) return toggleFocus(false);
+  const n = e.target.closest('[data-focus]'); if (!n || G.over) return;
+  if (!n.classList.contains('avail')) return;
+  if (me().focus) return UI.toast('Сначала дождитесь завершения текущего фокуса', 'warn');
+  sendCommand({ type: 'focus', id: n.dataset.focus });
+  setTimeout(renderFocus, 50);
 });
 
 // ---------- карточка страны ----------
@@ -328,6 +434,8 @@ function renderInfo() {
   const warNow = atWar(P, k), cap = G.ent[k].capitulated || G.ownedCount[k] === 0;
   const ctrlPct = Math.round(G.ownCtrl[k] / Math.max(1, G.ownedCount[k]) * 100);
   let badges = factionBadge(G.ent[k].faction);
+  const ovl = G.ent[k].overlord;
+  if (ovl != null && ovl >= 0) badges += `<span class="badge war" style="color:#f0d08a;border-color:#b49a55;background:rgba(180,154,85,.15)">⛓️ вассал: ${M.entities[ovl].name}</span>`;
   if (isHuman(k) && !mine) badges += `<span class="badge me">👤 ${esc(G.humans[k].name)}</span>`;
   if (mine) badges += '<span class="badge me">ВЫ</span>';
   else if (cap) badges += '<span class="badge war">КАПИТУЛИРОВАЛА</span>';
@@ -337,11 +445,20 @@ function renderInfo() {
   h += countryStatsHTML(k);
   h += `<div class="stats" style="padding-top:0"><div class="k">Контроль своей территории</div><div class="v">${ctrlPct}%</div>`;
   if (!mine && warNow) h += `<div class="k">Счёт войны</div><div class="v">${warScore(P, k)}</div><div class="k">Армия сейчас</div><div class="v">${fmtPeople(personnelOf(k))}</div>`;
+  const fc = G.ent[k].focus && focusById(k, G.ent[k].focus.id);
+  if (fc) h += `<div class="k">Нац. фокус</div><div class="v">${fc.icon} ${fc.name}</div>`;
+  const theirWars = [...(G.foes[k] || [])].filter(x => x !== P);
+  if (theirWars.length) h += `<div class="k">Воюет с</div><div class="v" style="color:#ffb09e">${theirWars.slice(0, 4).map(x => M.entities[x].name).join(', ')}${theirWars.length > 4 ? ` +${theirWars.length - 4}` : ''}</div>`;
   h += `</div><div class="ci-sect">`;
   if (mine) {
     h += `<div class="note">Это ваше государство. Стройте заводы, шахты, укрепления и ПВО на своей территории.</div>`;
+  } else if (G.ent[k].conference === P) {
+    h += `<div class="ok-note">🖋️ Мирная конференция: решите судьбу страны</div>
+      <button class="btn red wide" data-act="conf" data-c="annex">Аннексировать</button>
+      <button class="btn gold wide" data-act="conf" data-c="puppet">Сделать вассалом</button>
+      <button class="btn wide" data-act="conf" data-c="occupied">Только занятые земли</button>`;
   } else if (cap) {
-    h += `<div class="note">Государство более не существует как самостоятельная сила.</div>`;
+    h += `<div class="note">${G.ent[k].conference != null ? `Капитулировала. Судьбу решает ${M.entities[G.ent[k].conference].name}.` : 'Государство более не существует как самостоятельная сила.'}</div>`;
   } else if (G.over) {
     h += `<div class="note">Вы наблюдаете за игрой.</div>`;
   } else if (warNow) {
@@ -364,6 +481,7 @@ $('infoPanel').addEventListener('pointerdown', e => {
     case 'close': closeInfo(); return;
     case 'center': centerOn(en.label ? en.label.lon : en.capLon, en.label ? en.label.lat : en.capLat); break;
     case 'peace': sendCommand({ type: 'peace', target: k }); break;
+    case 'conf': sendCommand({ type: 'conference', target: k, choice: el.dataset.c }); setTimeout(renderInfo, 300); break;
     case 'declare': {
       const f = G.ent[k].faction;
       UI.event({
@@ -422,7 +540,8 @@ function resetWorld() {
 UI.toMenu = function () {
   UI.state = 'menu';
   evQueue.length = 0; $('modalWrap').classList.add('hidden');
-  ['hud', 'selectScreen', 'pauseMenu', 'mpScreen', 'roomPanel'].forEach(id => $(id).classList.add('hidden'));
+  ['hud', 'selectScreen', 'pauseMenu', 'mpScreen', 'roomPanel', 'focusPanel'].forEach(id => $(id).classList.add('hidden'));
+  UI.focusOpen = false;
   $('mainMenu').classList.remove('hidden');
   $('tooltip').classList.add('hidden');
   M.canvas.classList.add('menu-bg');
@@ -505,7 +624,8 @@ function selectCountry(k, noCenter) {
     h += `<div class="ci-sect"><h4>Сложность</h4><div class="seg">${['Лёгкая', 'Нормальная', 'Тяжёлая'].map((t, i) => `<button class="btn ${UI.difficulty === i ? 'on' : ''}" data-diff="${i}">${t}</button>`).join('')}</div></div>`;
     h += `<div class="ci-sect"><h4>Правила</h4>
       <label class="chk"><input type="checkbox" id="optAll" ${UI.optAlliances ? 'checked' : ''}> Альянсы (НАТО, ОДКБ) вступают в войну</label>
-      <label class="chk"><input type="checkbox" id="optCon" ${UI.optConflicts ? 'checked' : ''}> Текущие конфликты 2026 (Россия — Украина)</label></div>`;
+      <label class="chk"><input type="checkbox" id="optCon" ${UI.optConflicts ? 'checked' : ''}> Текущие конфликты 2026 (Россия — Украина)</label>
+      <label class="chk"><input type="checkbox" id="optLiv" ${UI.optLiving ? 'checked' : ''}> Живой мир (ИИ воюет и мирится сам)</label></div>`;
     h += `<div class="ci-sect"><button class="btn gold sel-start" id="btnStart">НАЧАТЬ ИГРУ</button></div>`;
   }
   $('selInfo').innerHTML = h;
@@ -516,6 +636,7 @@ function selectCountry(k, noCenter) {
     $('selInfo').querySelectorAll('[data-diff]').forEach(b => b.onclick = () => { UI.difficulty = +b.dataset.diff; selectCountry(k, true); });
     $('optAll').onchange = ev => UI.optAlliances = ev.target.checked;
     $('optCon').onchange = ev => UI.optConflicts = ev.target.checked;
+    $('optLiv').onchange = ev => UI.optLiving = ev.target.checked;
     $('btnStart').onclick = () => startGame(k);
   }
   if (!noCenter && e.label) {
@@ -544,10 +665,11 @@ UI.renderRoom = function () {
     h += `<div class="seg">${['Лёгкая', 'Нормальная', 'Тяжёлая'].map((t, i) => `<button class="btn ${o.difficulty === i ? 'on' : ''}" data-rdiff="${i}">${t}</button>`).join('')}</div>
       <label class="chk"><input type="checkbox" id="rAll" ${o.alliances ? 'checked' : ''}> Альянсы вступают в войну</label>
       <label class="chk"><input type="checkbox" id="rCon" ${o.conflicts ? 'checked' : ''}> Текущие конфликты 2026</label>
+      <label class="chk"><input type="checkbox" id="rLiv" ${o.living !== false ? 'checked' : ''}> Живой мир (ИИ воюет сам)</label>
       <button class="btn gold sel-start" id="btnRoomStart" ${allPicked ? '' : 'disabled'}>НАЧАТЬ ИГРУ</button>
       ${allPicked ? '' : '<div class="note">Все игроки должны выбрать страну</div>'}`;
   } else {
-    h += `<div class="note">Сложность: ${['лёгкая', 'нормальная', 'тяжёлая'][o.difficulty]} · альянсы: ${o.alliances ? 'да' : 'нет'} · конфликты 2026: ${o.conflicts ? 'да' : 'нет'}</div>
+    h += `<div class="note">Сложность: ${['лёгкая', 'нормальная', 'тяжёлая'][o.difficulty]} · альянсы: ${o.alliances ? 'да' : 'нет'} · конфликты 2026: ${o.conflicts ? 'да' : 'нет'} · живой мир: ${o.living !== false ? 'да' : 'нет'}</div>
       <div class="ok-note" style="margin-top:8px">⏳ Ожидание начала игры хостом…</div>`;
   }
   h += `</div><div class="rp-right"><div class="sec-title">Чат</div><div id="roomChat" class="chat-log"></div>
@@ -557,9 +679,9 @@ UI.renderRoom = function () {
   $('roomChat').innerHTML = oldChat; $('roomChat').scrollTop = 1e6;
   $('roomChatInput').onkeydown = ev => { if (ev.key === 'Enter') sendChat(ev.target); };
   if (host) {
-    const sendOpts = () => NET.send({ t: 'opts', opts: { difficulty: +($('roomPanel').querySelector('[data-rdiff].on') || { dataset: { rdiff: o.difficulty } }).dataset.rdiff, alliances: $('rAll').checked, conflicts: $('rCon').checked } });
-    $('roomPanel').querySelectorAll('[data-rdiff]').forEach(b => b.onclick = () => { NET.send({ t: 'opts', opts: { difficulty: +b.dataset.rdiff, alliances: $('rAll').checked, conflicts: $('rCon').checked } }); });
-    $('rAll').onchange = sendOpts; $('rCon').onchange = sendOpts;
+    const sendOpts = () => NET.send({ t: 'opts', opts: { difficulty: +($('roomPanel').querySelector('[data-rdiff].on') || { dataset: { rdiff: o.difficulty } }).dataset.rdiff, alliances: $('rAll').checked, conflicts: $('rCon').checked, living: $('rLiv').checked } });
+    $('roomPanel').querySelectorAll('[data-rdiff]').forEach(b => b.onclick = () => { NET.send({ t: 'opts', opts: { difficulty: +b.dataset.rdiff, alliances: $('rAll').checked, conflicts: $('rCon').checked, living: $('rLiv').checked } }); });
+    $('rAll').onchange = sendOpts; $('rCon').onchange = sendOpts; $('rLiv').onchange = sendOpts;
     $('btnRoomStart').onclick = () => NET.send({ t: 'start' });
   }
   if (UI.selCountry >= 0) selectCountry(UI.selCountry, true);
@@ -572,7 +694,7 @@ UI.renderRoom = function () {
 function startGame(k) {
   NET.mode = 'single'; NET.isHost = true;
   G.me = k;
-  newGame([{ idx: k, name: NET.name }], { difficulty: UI.difficulty, alliances: UI.optAlliances, conflicts: UI.optConflicts });
+  newGame([{ idx: k, name: NET.name }], { difficulty: UI.difficulty, alliances: UI.optAlliances, conflicts: UI.optConflicts, living: UI.optLiving });
   enterGame(false);
 }
 
@@ -590,6 +712,7 @@ function enterGame(loaded) {
   M.selEnt = -1; M.hoverEnt = -1; UI.infoEnt = -1;
   $('infoPanel').classList.add('hidden');
   UI.panel = null; $('sidePanel').classList.add('hidden');
+  UI.newsArchive = []; toggleFocus(false);
   document.querySelectorAll('#leftbar .lbtn').forEach(b => b.classList.remove('on'));
   setMode(null);
   $('pmSave').classList.toggle('hidden', NET.mode === 'mp');
@@ -639,6 +762,10 @@ function showHelp() {
       <li><b>Армии:</b> ЛКМ — выбрать (Shift — несколько, Shift+рамка, Q — все). Перетащите армию на вражеский город или ПКМ по карте — приказ движения.</li>
       <li><b>Стрелка наступления (F):</b> нарисуйте вектор — армии пойдут по нему, захватывая территорию.</li>
       <li><b>Линия фронта (G):</b> нарисуйте линию — армии распределятся вдоль неё.</li>
+      <li><b>Национальные фокусы (N):</b> выберите цель развития — через N дней страна получит бонусы. Выполненные фокусы попадают в газету.</li>
+      <li><b>Окружения:</b> армия, отрезанная от своих городов и портов, теряет снабжение (красный «!»), людей и организацию.</li>
+      <li><b>Капитуляция:</b> победитель решает — аннексировать, сделать вассалом или забрать только занятые земли.</li>
+      <li><b>Газета (M):</b> новости со всего мира. В режиме «Живой мир» ИИ сам начинает и заканчивает войны.</li>
       <li><b>Мультиплеер:</b> создайте комнату, друзья увидят её в списке и войдут. Каждый выбирает страну, хост начинает игру. Enter — чат.</li></ul>`,
     buttons: [['Понятно', null]],
   });
@@ -793,7 +920,8 @@ function updateTooltip(x, y, k) {
       h = `<div class="tt-h">${a.name}</div><div>${e.name}${isHuman(a.owner) && a.owner !== G.me ? ` · 👤 ${esc(G.humans[a.owner].name)}` : ''}</div>
         <div>Личный состав: <b>${fmtPeople(a.str)}</b> (${Math.max(1, Math.round(a.str / 10000))} див.)</div>
         <div>Организация: <b>${Math.round(a.org * 100)}%</b> · сила ${Math.round(a.str / a.maxStr * 100)}%</div>
-        <div class="tt-d">Статус: ${status}</div>`;
+        <div class="tt-d">Статус: ${status}</div>` +
+        (a.sup === false ? `<div class="tt-r">⛔ В окружении: нет снабжения — теряет людей и организацию, атака −35%</div>` : '');
       if (a.owner === G.me) h += `<div class="tt-g">Перетащите на город, чтобы отдать приказ</div>`;
     }
     if (!h && UI.mode === 'build') {
@@ -952,6 +1080,11 @@ function drawArmies(c, prog) {
     c.fillStyle = a.org > 0.3 ? '#5fd04a' : '#d0a040'; c.fillRect(x0 + 1, y0 + H + 1, (W - 2) * a.org, 2);
     c.fillStyle = '#d9c060'; c.fillRect(x0 + 1, y0 + H + 3.5, (W - 2) * Math.min(1, a.str / a.maxStr), 1.8);
     if (a.retreating) { c.font = '700 12px Oswald'; c.fillStyle = '#ffaa3c'; c.fillText('↩', x0 + W + 7, y0 + 7); }
+    if (a.sup === false) { // окружение
+      c.fillStyle = '#e0503d'; c.beginPath(); c.arc(x0 - 6, y0 + 4, 6, 0, Math.PI * 2); c.fill();
+      c.strokeStyle = '#000'; c.lineWidth = 1; c.stroke();
+      c.font = '700 10px Oswald'; c.fillStyle = '#fff'; c.fillText('!', x0 - 6, y0 + 4.5);
+    }
     a._sx = it.x; a._sy = it.y;
   }
 }
@@ -1172,6 +1305,8 @@ function bindUI() {
       case 'KeyA': togglePanel('army'); break;
       case 'KeyW': togglePanel('war'); break;
       case 'KeyE': togglePanel('eco'); break;
+      case 'KeyN': toggleFocus(); break;
+      case 'KeyM': togglePanel('news'); break;
       case 'KeyF': setMode('arrow'); break;
       case 'KeyG': setMode('front'); break;
       case 'KeyR': setMode('missile'); break;
@@ -1181,6 +1316,7 @@ function bindUI() {
         if (UI.drawing) UI.drawing = null;
         else if (UI.mode) setMode(null);
         else if (G.selected.size) { G.selected.clear(); updateArmyBar(); renderPanel(); }
+        else if (UI.focusOpen) toggleFocus(false);
         else if (UI.infoEnt >= 0) closeInfo();
         else if (UI.panel) togglePanel(UI.panel);
         else showPause();
@@ -1195,6 +1331,7 @@ function bindUI() {
   $('btnSlower').onclick = () => setSpeed(G.speed - 1);
   $('dateBox').onclick = togglePause;
   $('tbCountry').onclick = () => openInfo(G.me);
+  $('tbRes').addEventListener('click', e => { if (e.target.closest('.focus-res')) toggleFocus(); });
 
   $('btnNew').onclick = () => { UI.selCountry = -1; openSelect('single'); };
   $('btnMP').onclick = () => UI.openMP();

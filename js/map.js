@@ -45,6 +45,7 @@ function toGeo(sx, sy) { return [(sx - M.ox) / M.z - 180, LAT_TOP - (sy - M.oy) 
 function hexToRgb(h) { const n = parseInt(h.slice(1), 16); return [(n >> 16) & 255, (n >> 8) & 255, n & 255]; }
 function rgbToHex(r, g, b) { return '#' + [r, g, b].map(v => Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, '0')).join(''); }
 function shade(hex, f) { const [r, g, b] = hexToRgb(hex); return f >= 0 ? rgbToHex(r + (255 - r) * f, g + (255 - g) * f, b + (255 - b) * f) : rgbToHex(r * (1 + f), g * (1 + f), b * (1 + f)); }
+function mixHex(a, b, t) { const x = hexToRgb(a), y = hexToRgb(b); return rgbToHex(x[0] + (y[0] - x[0]) * t, x[1] + (y[1] - x[1]) * t, x[2] + (y[2] - x[2]) * t); }
 function hashStr(s) { let h = 2166136261; for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); } return h >>> 0; }
 function hslToHex(h, s, l) {
   s /= 100; l /= 100;
@@ -400,6 +401,8 @@ function renderLayer() {
   for (const e of M.entities) {
     if (!visible(e)) continue;
     let col = e.color;
+    const ov = typeof G !== 'undefined' && G.ent[e.idx] ? G.ent[e.idx].overlord : null;
+    if (ov != null && ov >= 0) col = mixHex(col, M.entities[ov].color, 0.55); // вассал — в цвет сюзерена
     if (e.idx === M.hoverEnt) col = shade(col, 0.18);
     c.fillStyle = col; c.fill(e.path);
   }
